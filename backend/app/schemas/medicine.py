@@ -50,10 +50,19 @@ class MedicineCreateRequest(BaseModel):
     family_profile_id: str | None = None
     name: str = Field(..., min_length=1, max_length=150)
     generic_name: str | None = Field(default=None, max_length=150)
+    medicine_form: str | None = Field(default=None, max_length=80)
     category: str | None = Field(default=None, max_length=100)
     dosage_strength: str | None = Field(default=None, max_length=100)
+    dose_per_administration: str | None = Field(default=None, max_length=120)
     dosage_instructions: str | None = Field(default=None, max_length=500)
+    food_instructions: str | None = Field(default=None, max_length=200)
+    additional_instructions: str | None = Field(default=None, max_length=300)
+    frequency_pattern: str | None = Field(default=None, max_length=40)
     frequency: str | None = Field(default=None, max_length=200)
+    morning_dose: str | None = Field(default=None, max_length=40)
+    afternoon_dose: str | None = Field(default=None, max_length=40)
+    evening_dose: str | None = Field(default=None, max_length=40)
+    bedtime_dose: str | None = Field(default=None, max_length=40)
     duration: str | None = Field(default=None, max_length=200)
     start_date: date | None = None
     end_date: date | None = None
@@ -78,10 +87,19 @@ class MedicineCreateRequest(BaseModel):
     @field_validator(
         "family_profile_id",
         "generic_name",
+        "medicine_form",
         "category",
         "dosage_strength",
+        "dose_per_administration",
         "dosage_instructions",
+        "food_instructions",
+        "additional_instructions",
+        "frequency_pattern",
         "frequency",
+        "morning_dose",
+        "afternoon_dose",
+        "evening_dose",
+        "bedtime_dose",
         "duration",
         "notes",
     )
@@ -108,10 +126,19 @@ class MedicineUpdateRequest(BaseModel):
     family_profile_id: str | None = None
     name: str | None = Field(default=None, min_length=1, max_length=150)
     generic_name: str | None = Field(default=None, max_length=150)
+    medicine_form: str | None = Field(default=None, max_length=80)
     category: str | None = Field(default=None, max_length=100)
     dosage_strength: str | None = Field(default=None, max_length=100)
+    dose_per_administration: str | None = Field(default=None, max_length=120)
     dosage_instructions: str | None = Field(default=None, max_length=500)
+    food_instructions: str | None = Field(default=None, max_length=200)
+    additional_instructions: str | None = Field(default=None, max_length=300)
+    frequency_pattern: str | None = Field(default=None, max_length=40)
     frequency: str | None = Field(default=None, max_length=200)
+    morning_dose: str | None = Field(default=None, max_length=40)
+    afternoon_dose: str | None = Field(default=None, max_length=40)
+    evening_dose: str | None = Field(default=None, max_length=40)
+    bedtime_dose: str | None = Field(default=None, max_length=40)
     duration: str | None = Field(default=None, max_length=200)
     start_date: date | None = None
     end_date: date | None = None
@@ -140,10 +167,19 @@ class MedicineUpdateRequest(BaseModel):
     @field_validator(
         "family_profile_id",
         "generic_name",
+        "medicine_form",
         "category",
         "dosage_strength",
+        "dose_per_administration",
         "dosage_instructions",
+        "food_instructions",
+        "additional_instructions",
+        "frequency_pattern",
         "frequency",
+        "morning_dose",
+        "afternoon_dose",
+        "evening_dose",
+        "bedtime_dose",
         "duration",
         "notes",
     )
@@ -195,10 +231,18 @@ class MedicineResponse(BaseModel):
     family_profile_id: str | None = None
     name: str
     generic_name: str | None = None
+    medicine_form: str | None = None
     category: str | None = None
     dosage_strength: str | None = None
+    dose_per_administration: str | None = None
     dosage_instructions: str | None = None
+    food_instructions: str | None = None
+    additional_instructions: str | None = None
+    frequency_pattern: str | None = None
     frequency: str | None = None
+    morning_dose: str | None = None
+    afternoon_dose: str | None = None
+    evening_dose: str | None = None
     duration: str | None = None
     start_date: date | None = None
     end_date: date | None = None
@@ -209,6 +253,7 @@ class MedicineResponse(BaseModel):
     notes: str | None = None
     status: MedicineStatus
     data_source: MedicineDataSource
+    prescription_id: str | None = None
     is_low_stock: bool
     safety_note: str = (
         "Information is stored as entered for organization only. "

@@ -10,7 +10,7 @@ from typing import Any
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import CollectionInvalid, PyMongoError
+from pymongo.errors import CollectionInvalid, DuplicateKeyError, OperationFailure, PyMongoError
 
 from app.config import settings
 
@@ -29,6 +29,10 @@ REQUIRED_COLLECTIONS: tuple[str, ...] = (
     "assistant_feedback",
     "medical_documents",
     "medical_chunks",
+    "appointments",
+    "push_subscriptions",
+    "audit_logs",
+    "medicine_labels",
 )
 
 
@@ -53,6 +57,28 @@ def _create_client() -> AsyncMongoClient[dict[str, Any]]:
     )
 
 
+async def _ensure_unique_index(
+    collection: AsyncCollection[dict[str, Any]],
+    keys: list[tuple[str, int]],
+    *,
+    name: str,
+    **kwargs: Any,
+) -> bool:
+    """Create a unique index safely without failing startup or deleting existing user data."""
+    try:
+        await collection.create_index(keys, unique=True, name=name, **kwargs)
+        return True
+    except (DuplicateKeyError, OperationFailure) as exc:
+        logger.warning(
+            "Could not enforce unique index '%s' on '%s' due to existing duplicate/empty "
+            "records or index conflict (code=%s). No user data was deleted.",
+            name,
+            collection.name,
+            getattr(exc, "code", None),
+        )
+        return False
+
+
 async def ensure_collections_and_indexes(
     db: AsyncDatabase[dict[str, Any]],
 ) -> None:
@@ -67,10 +93,16 @@ async def ensure_collections_and_indexes(
                 # Collection was created concurrently by another worker.
                 pass
 
-    # Users: enforce unique email addresses
-    await db["users"].create_index(
+    # Users: enforce unique Supabase UUID and unique email addresses
+    await _ensure_unique_index(
+        db["users"],
+        [("supabase_user_id", ASCENDING)],
+        sparse=True,
+        name="uq_users_supabase_user_id",
+    )
+    await _ensure_unique_index(
+        db["users"],
         [("email", ASCENDING)],
-        unique=True,
         name="uq_users_email",
     )
 
@@ -179,13 +211,13 @@ async def ensure_collections_and_indexes(
         [("owner_user_id", ASCENDING), ("scheduled_at", DESCENDING)],
         name="idx_notifications_owner_scheduled_at",
     )
-    await db["notifications"].create_index(
+    await _ensure_unique_index(
+        db["notifications"],
         [
             ("owner_user_id", ASCENDING),
             ("reminder_id", ASCENDING),
             ("scheduled_at", ASCENDING),
         ],
-        unique=True,
         name="uq_notifications_reminder_occurrence",
     )
 
@@ -218,13 +250,13 @@ async def ensure_collections_and_indexes(
         [("owner_user_id", ASCENDING), ("scheduled_at", DESCENDING)],
         name="idx_medication_logs_owner_scheduled_at",
     )
-    await db["medication_logs"].create_index(
+    await _ensure_unique_index(
+        db["medication_logs"],
         [
             ("owner_user_id", ASCENDING),
             ("reminder_id", ASCENDING),
             ("scheduled_at", ASCENDING),
         ],
-        unique=True,
         partialFilterExpression={"reminder_id": {"$type": "string"}},
         name="uq_medication_logs_reminder_occurrence",
     )
@@ -257,7 +289,13 @@ async def ensure_collections_and_indexes(
         name="idx_assistant_feedback_owner_conversation",
     )
 
-    # Medical documents & chunks: provenance and FAISS vector linkage
+    # Medical documents & chunks: provenance, deduplication, and FAISS vector linkage
+    await _ensure_unique_index(
+        db["medical_documents"],
+        [("content_hash", ASCENDING)],
+        sparse=True,
+        name="uq_medical_documents_content_hash",
+    )
     await db["medical_documents"].create_index(
         [("user_id", ASCENDING)],
         name="idx_medical_documents_user_id",
@@ -281,6 +319,39 @@ async def ensure_collections_and_indexes(
     await db["medical_chunks"].create_index(
         [("vector_id", ASCENDING)],
         name="idx_medical_chunks_vector_id",
+    )
+
+    # Appointments: user-scoped doctor visit schedule
+    await db["appointments"].create_index(
+        [("owner_user_id", ASCENDING), ("appointment_datetime_utc", ASCENDING)],
+        name="idx_appointments_owner_datetime",
+    )
+    await db["appointments"].create_index(
+        [("owner_user_id", ASCENDING), ("family_profile_id", ASCENDING)],
+        name="idx_appointments_owner_profile",
+    )
+
+    # Web Push subscriptions: unique per endpoint, owner-scoped
+    await _ensure_unique_index(
+        db["push_subscriptions"],
+        [("endpoint", ASCENDING)],
+        name="uq_push_subscriptions_endpoint",
+    )
+    await db["push_subscriptions"].create_index(
+        [("owner_user_id", ASCENDING)],
+        name="idx_push_subscriptions_owner_user_id",
+    )
+
+    # Audit logs: privacy-safe action history (no PII/secrets)
+    await db["audit_logs"].create_index(
+        [("owner_user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_audit_logs_owner_created_at",
+    )
+
+    # Medicine label scans: separate from prescriptions
+    await db["medicine_labels"].create_index(
+        [("owner_user_id", ASCENDING), ("created_at", DESCENDING)],
+        name="idx_medicine_labels_owner_created_at",
     )
 
 

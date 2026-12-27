@@ -1,0 +1,26 @@
+[
+  {
+    "filename": "nhs_food_timing_instructions.txt",
+    "title": "Taking Medicines With Food, After Food, or on an Empty Stomach",
+    "source_organization": "NHS (National Health Service)",
+    "source_url": "https://www.nhs.uk/medicines/"
+  },
+  {
+    "filename": "nhs_medlineplus_dosage_frequencies.txt",
+    "title": "Common Prescription Dosage Schedules and Timing Terms",
+    "source_organization": "MedlinePlus & NHS Patient Guidance",
+    "source_url": "https://medlineplus.gov/medicines.html"
+  },
+  {
+    "filename": "medlineplus_storing_disposing_medicines.txt",
+    "title": "Storing and Disposing of Medicines Safely",
+    "source_organization": "MedlinePlus (U.S. National Library of Medicine)",
+    "source_url": "https://medlineplus.gov/ency/patientinstructions/000534.htm"
+  },
+  {
+    "filename": "medlineplus_medication_errors_labels.txt",
+    "title": "Understanding Prescription Labels and Preventing Medication Errors",
+    "source_organization": "MedlinePlus (U.S. National Library of Medicine)",
+    "source_url": "https://medlineplus.gov/medicationerrors.html"
+  }
+]

@@ -62,7 +62,20 @@ class ReminderCreateRequest(BaseModel):
     )
     start_date: date
     end_date: date | None = None
+    food_instructions: str | None = Field(default=None, max_length=200)
+    additional_instructions: str | None = Field(default=None, max_length=300)
+    dosage_strength: str | None = Field(default=None, max_length=100)
+    dose_per_administration: str | None = Field(default=None, max_length=120)
+    slot_period: str | None = Field(default=None, max_length=30)
     is_active: bool = True
+
+    @field_validator("food_instructions", "additional_instructions", "dosage_strength", "dose_per_administration", "slot_period")
+    @classmethod
+    def clean_food_instructions(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("title")
     @classmethod
@@ -116,7 +129,20 @@ class ReminderUpdateRequest(BaseModel):
     weekdays: list[int] | None = None
     start_date: date | None = None
     end_date: date | None = None
+    food_instructions: str | None = Field(default=None, max_length=200)
+    additional_instructions: str | None = Field(default=None, max_length=300)
+    dosage_strength: str | None = Field(default=None, max_length=100)
+    dose_per_administration: str | None = Field(default=None, max_length=120)
+    slot_period: str | None = Field(default=None, max_length=30)
     is_active: bool | None = None
+
+    @field_validator("food_instructions", "additional_instructions", "dosage_strength", "dose_per_administration", "slot_period")
+    @classmethod
+    def clean_upd_food_instructions(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("title")
     @classmethod
@@ -172,6 +198,13 @@ class ReminderResponse(BaseModel):
     weekdays: list[int]
     start_date: date
     end_date: date | None = None
+    food_instructions: str | None = None
+    additional_instructions: str | None = None
+    dosage_strength: str | None = None
+    dose_per_administration: str | None = None
+    slot_period: str | None = None
+    prescription_id: str | None = None
+    source_type: str = "manual"
     is_active: bool
     next_occurrence_utc: datetime | None = None
     safety_note: str = (
@@ -192,5 +225,12 @@ class ScheduledOccurrenceResponse(BaseModel):
     reminder_time: str
     timezone: str
     recurrence_type: RecurrenceType
+    food_instructions: str | None = None
+    additional_instructions: str | None = None
+    dosage_strength: str | None = None
+    dose_per_administration: str | None = None
+    slot_period: str | None = None
+    prescription_id: str | None = None
+    source_type: str = "manual"
     scheduled_at_utc: datetime
     scheduled_local: str

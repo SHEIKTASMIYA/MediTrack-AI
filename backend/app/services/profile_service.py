@@ -10,9 +10,11 @@ from pymongo import ASCENDING, ReturnDocument
 
 from app.database import get_collection
 from app.schemas.profile import (
+    DEFAULT_REMINDER_TIMES,
     FamilyProfileCreateRequest,
     FamilyProfileResponse,
     FamilyProfileUpdateRequest,
+    ReminderSlotTimes,
     UserProfileResponse,
     UserProfileUpdateRequest,
 )
@@ -30,11 +32,24 @@ def _parse_object_id(value: str, label: str = "profile_id") -> ObjectId:
 
 
 def _serialize_user_profile(doc: dict[str, Any]) -> UserProfileResponse:
+    user_id = doc.get("supabase_user_id") or str(doc["_id"])
+    raw_times = doc.get("reminder_times")
+    merged_times = dict(DEFAULT_REMINDER_TIMES)
+    if isinstance(raw_times, dict):
+        for k in DEFAULT_REMINDER_TIMES:
+            if isinstance(raw_times.get(k), str) and raw_times[k].strip():
+                merged_times[k] = raw_times[k].strip()
     return UserProfileResponse(
-        id=str(doc["_id"]),
+        id=str(user_id),
         full_name=doc["full_name"],
         email=doc["email"],
         phone_number=doc.get("phone_number"),
+        preferred_timezone=doc.get("preferred_timezone") or "Asia/Kolkata",
+        preferred_language=doc.get("preferred_language") or "en",
+        auto_decrement_stock=bool(doc.get("auto_decrement_stock", False)),
+        allergies=doc.get("allergies"),
+        health_conditions=doc.get("health_conditions"),
+        reminder_times=ReminderSlotTimes(**merged_times),
         created_at=doc["created_at"],
     )
 
@@ -56,10 +71,12 @@ def _serialize_family_profile(doc: dict[str, Any]) -> FamilyProfileResponse:
 
 
 async def get_user_profile(user_id: str) -> UserProfileResponse:
-    """Return the authenticated user's profile without sensitive fields."""
-    object_id = _parse_object_id(user_id, label="user_id")
+    """Return the authenticated Supabase user's MongoDB profile without sensitive fields."""
     users = get_collection("users")
-    doc = await users.find_one({"_id": object_id}, {"hashed_password": 0})
+    doc = await users.find_one(
+        {"supabase_user_id": user_id},
+        {"hashed_password": 0},
+    )
     if doc is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -72,16 +89,29 @@ async def update_user_profile(
     user_id: str,
     payload: UserProfileUpdateRequest,
 ) -> UserProfileResponse:
-    """Update allowed personal profile fields (full_name, phone_number)."""
-    object_id = _parse_object_id(user_id, label="user_id")
+    """Update allowed personal profile fields and configurable reminder slot times."""
     updates = payload.model_dump(exclude_unset=True)
+
+    if "preferred_timezone" in updates and updates["preferred_timezone"] is not None:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        tz_clean = updates["preferred_timezone"].strip()
+        try:
+            ZoneInfo(tz_clean)
+        except ZoneInfoNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid timezone: '{tz_clean}'.",
+            ) from exc
+        updates["preferred_timezone"] = tz_clean
 
     users = get_collection("users")
     if not updates:
         return await get_user_profile(user_id)
 
+    updates["updated_at"] = datetime.now(UTC)
+
     updated_doc = await users.find_one_and_update(
-        {"_id": object_id},
+        {"supabase_user_id": user_id},
         {"$set": updates},
         projection={"hashed_password": 0},
         return_document=ReturnDocument.AFTER,
@@ -193,3 +223,94 @@ async def delete_family_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Family profile not found.",
         )
+
+
+def _json_safe(doc: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in doc.items():
+        if k in {"hashed_password", "storage_filename", "storage_reference", "keys"}:
+            continue
+        if isinstance(v, ObjectId):
+            out[k] = str(v)
+        elif isinstance(v, (datetime, date)):
+            out[k] = v.isoformat()
+        else:
+            out[k] = v
+    return out
+
+
+async def export_user_data(user_id: str) -> dict[str, Any]:
+    """Export all MongoDB records owned by the authenticated user (excludes secrets/hashes)."""
+    profile_doc = await get_collection("users").find_one(
+        {"supabase_user_id": user_id},
+        {"hashed_password": 0},
+    )
+    export: dict[str, Any] = {
+        "exported_at_utc": datetime.now(UTC).isoformat(),
+        "user_profile": _json_safe(profile_doc) if profile_doc else None,
+    }
+    for col_name in (
+        "family_profiles",
+        "medicines",
+        "prescriptions",
+        "reminders",
+        "notifications",
+        "medication_logs",
+        "appointments",
+        "chat_history",
+        "assistant_feedback",
+        "medicine_labels",
+    ):
+        docs = await get_collection(col_name).find({"owner_user_id": user_id}).to_list(length=None)
+        export[col_name] = [_json_safe(d) for d in docs]
+    return export
+
+
+async def delete_user_account(user_id: str) -> dict[str, Any]:
+    """Delete all MongoDB records and stored files owned by the authenticated user.
+
+    Note: The Supabase Auth login identity must also be deleted via Supabase Admin
+    or user dashboard if the user wishes to remove login credentials permanently.
+    """
+    from app.services.storage_service import delete_private_document
+
+    # Delete stored prescription & label files first
+    rx_docs = await get_collection("prescriptions").find(
+        {"owner_user_id": user_id},
+        {"storage_backend": 1, "storage_reference": 1, "storage_filename": 1},
+    ).to_list(length=None)
+    for rx in rx_docs:
+        ref = rx.get("storage_reference") or rx.get("storage_filename")
+        if ref:
+            await delete_private_document(rx.get("storage_backend"), ref)
+
+    label_docs = await get_collection("medicine_labels").find(
+        {"owner_user_id": user_id},
+        {"storage_backend": 1, "storage_reference": 1},
+    ).to_list(length=None)
+    for lbl in label_docs:
+        ref = lbl.get("storage_reference")
+        if ref:
+            await delete_private_document(lbl.get("storage_backend"), ref)
+
+    deleted_counts: dict[str, int] = {}
+    for col_name in (
+        "family_profiles",
+        "medicines",
+        "prescriptions",
+        "reminders",
+        "notifications",
+        "medication_logs",
+        "appointments",
+        "chat_history",
+        "assistant_feedback",
+        "push_subscriptions",
+        "medicine_labels",
+        "audit_logs",
+    ):
+        res = await get_collection(col_name).delete_many({"owner_user_id": user_id})
+        deleted_counts[col_name] = res.deleted_count
+
+    user_res = await get_collection("users").delete_one({"supabase_user_id": user_id})
+    deleted_counts["users"] = user_res.deleted_count
+    return {"deleted": True, "counts": deleted_counts}
