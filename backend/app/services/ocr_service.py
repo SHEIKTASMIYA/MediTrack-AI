@@ -1616,6 +1616,23 @@ def extract_text_from_document(
                         )
                         continue
 
+                    # Scanned PDF page: skip heavy local TrOCR when disabled in low-memory mode
+                    if not settings.is_local_trocr_enabled:
+                        pages.append(
+                            OCRPageResult(
+                                page_number=page_num,
+                                text="",
+                                method="manual_review_required",
+                                confidence=None,
+                                note=(
+                                    "Scanned image OCR (TrOCR) is disabled in low-memory production mode. "
+                                    "Please upload a digital PDF with selectable text or enter the medicine details manually."
+                                ),
+                                diagnostics=[],
+                            )
+                        )
+                        continue
+
                     # Scanned PDF page: rasterize and run No-Tesseract Hybrid TrOCR
                     pix = page.get_pixmap(dpi=dpi)
                     img_bytes = pix.tobytes("png")
@@ -1638,22 +1655,37 @@ def extract_text_from_document(
     else:
         if stage_callback:
             stage_callback("extracting_text")
-        try:
-            with Image.open(file_path) as img:
-                ocr_text, ocr_conf, method, note, diag = _run_hybrid_ocr_with_diagnostics(img)
-        except Exception:
-            return [], "", "Unable to open or preprocess image document."
-
-        pages.append(
-            OCRPageResult(
-                page_number=1,
-                text=ocr_text,
-                method=method if ocr_text else "failed",
-                confidence=ocr_conf,
-                note=note,
-                diagnostics=diag,
+        if not settings.is_local_trocr_enabled:
+            pages.append(
+                OCRPageResult(
+                    page_number=1,
+                    text="",
+                    method="manual_review_required",
+                    confidence=None,
+                    note=(
+                        "Scanned image OCR (TrOCR) is disabled in low-memory production mode. "
+                        "Please upload a digital PDF with selectable text or enter the medicine details manually."
+                    ),
+                    diagnostics=[],
+                )
             )
-        )
+        else:
+            try:
+                with Image.open(file_path) as img:
+                    ocr_text, ocr_conf, method, note, diag = _run_hybrid_ocr_with_diagnostics(img)
+            except Exception:
+                return [], "", "Unable to open or preprocess image document."
+
+            pages.append(
+                OCRPageResult(
+                    page_number=1,
+                    text=ocr_text,
+                    method=method if ocr_text else "failed",
+                    confidence=ocr_conf,
+                    note=note,
+                    diagnostics=diag,
+                )
+            )
 
     combined_text = "\n\n".join(
         f"--- Page {p.page_number} ---\n{p.text}" for p in pages if p.text.strip()
