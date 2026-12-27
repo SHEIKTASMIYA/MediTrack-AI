@@ -62,7 +62,7 @@ async def create_medication_log(
     payload: MedicationLogCreateRequest,
 ) -> MedicationLogResponse:
     """Record a Taken, Missed, or Skipped dose while preventing duplicate logs."""
-    await verify_medicine_ownership(owner_user_id, payload.medicine_id)
+    med_doc = await verify_medicine_ownership(owner_user_id, payload.medicine_id)
     await verify_family_profile_ownership(owner_user_id, payload.family_profile_id)
 
     if payload.reminder_id is not None and payload.reminder_id.strip():
@@ -90,6 +90,7 @@ async def create_medication_log(
     doc: dict[str, Any] = {
         "owner_user_id": owner_user_id,
         "medicine_id": payload.medicine_id,
+        "medicine_name": med_doc.get("name"),
         "family_profile_id": (
             payload.family_profile_id.strip()
             if payload.family_profile_id and payload.family_profile_id.strip()
@@ -117,6 +118,23 @@ async def create_medication_log(
         ) from exc
 
     doc["_id"] = result.inserted_id
+
+    # Optional user-configured stock decrement when explicitly marked Taken
+    if payload.status == MedicationLogStatus.TAKEN:
+        try:
+            user_doc = await get_collection("users").find_one(
+                {"supabase_user_id": owner_user_id},
+                {"auto_decrement_stock": 1},
+            )
+            if user_doc and user_doc.get("auto_decrement_stock"):
+                med_oid = parse_object_id(payload.medicine_id, label="medicine_id")
+                await get_collection("medicines").update_one(
+                    {"_id": med_oid, "owner_user_id": owner_user_id, "stock_quantity": {"$gte": 1}},
+                    {"$inc": {"stock_quantity": -1}, "$set": {"updated_at": now}},
+                )
+        except Exception:
+            pass
+
     return _serialize_log(doc)
 
 
@@ -308,6 +326,7 @@ async def get_adherence_summary(
     owner_user_id: str,
     start_date: date | None = None,
     end_date: date | None = None,
+    family_profile_id: str | None = None,
 ) -> AdherenceSummaryResponse:
     """Compute overall adherence summary for the authenticated user."""
     now_utc = datetime.now(UTC)
@@ -322,9 +341,12 @@ async def get_adherence_summary(
         else now_utc
     )
 
-    logs = await get_collection("medication_logs").find(
-        {"owner_user_id": owner_user_id},
-    ).to_list(length=None)
+    query: dict[str, Any] = {"owner_user_id": owner_user_id}
+    if family_profile_id and family_profile_id.strip():
+        await verify_family_profile_ownership(owner_user_id, family_profile_id.strip())
+        query["family_profile_id"] = family_profile_id.strip()
+
+    logs = await get_collection("medication_logs").find(query).to_list(length=None)
 
     filtered = [doc for doc in logs if _log_in_date_range(doc, start_dt, end_dt)]
 
@@ -350,14 +372,18 @@ async def get_adherence_summary(
 async def get_weekly_adherence(
     owner_user_id: str,
     weeks: int = 4,
+    family_profile_id: str | None = None,
 ) -> WeeklyAdherenceResponse:
     """Return week-by-week adherence trend for the most recent `weeks` weeks."""
     today_utc = datetime.now(UTC).date()
     current_monday = today_utc - timedelta(days=today_utc.weekday())
 
-    logs = await get_collection("medication_logs").find(
-        {"owner_user_id": owner_user_id},
-    ).to_list(length=None)
+    query: dict[str, Any] = {"owner_user_id": owner_user_id}
+    if family_profile_id and family_profile_id.strip():
+        await verify_family_profile_ownership(owner_user_id, family_profile_id.strip())
+        query["family_profile_id"] = family_profile_id.strip()
+
+    logs = await get_collection("medication_logs").find(query).to_list(length=None)
 
     points: list[WeeklyAdherencePoint] = []
     for offset in range(weeks - 1, -1, -1):
@@ -437,3 +463,110 @@ async def get_medicine_adherence(
         recorded_or_finalized_count=recorded_total,
         adherence_percentage=_calc_adherence_pct(taken, recorded_total),
     )
+
+
+async def generate_pdf_adherence_report(
+    owner_user_id: str,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    family_profile_id: str | None = None,
+) -> bytes:
+    """Generate a downloadable PDF medication adherence report using PyMuPDF."""
+    import pymupdf
+
+    summary = await get_adherence_summary(
+        owner_user_id,
+        start_date=start_date,
+        end_date=end_date,
+        family_profile_id=family_profile_id,
+    )
+    weekly = await get_weekly_adherence(
+        owner_user_id,
+        weeks=4,
+        family_profile_id=family_profile_id,
+    )
+    med_query: dict[str, Any] = {"owner_user_id": owner_user_id}
+    if family_profile_id and family_profile_id.strip():
+        med_query["family_profile_id"] = family_profile_id.strip()
+    meds = await get_collection("medicines").find(med_query).to_list(length=100)
+    logs = await get_collection("medication_logs").find(med_query).sort("recorded_at", DESCENDING).to_list(length=40)
+
+    med_name_map = {str(m["_id"]): m.get("name", "Medicine") for m in meds}
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)  # A4
+    y = 48
+
+    def write_line(text: str, size: int = 10, color: tuple[float, float, float] = (0.1, 0.12, 0.16), bold: bool = False) -> None:
+        nonlocal page, y
+        if y > 785:
+            page = doc.new_page(width=595, height=842)
+            y = 48
+        page.insert_text(
+            (46, y),
+            text[:105],
+            fontsize=size,
+            fontname="hebo" if bold else "helv",
+            color=color,
+        )
+        y += size + 7
+
+    write_line("MediTrack AI — Medication Adherence Report", size=17, color=(0.06, 0.46, 0.43), bold=True)
+    write_line(
+        f"Period: {summary.start_date.isoformat()} to {summary.end_date.isoformat()}   |   "
+        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')}",
+        size=9,
+        color=(0.35, 0.4, 0.46),
+    )
+    y += 8
+
+    adh_str = f"{summary.adherence_percentage:.1f}%" if summary.adherence_percentage is not None else "No finalized doses"
+    write_line("Summary Metrics", size=12, bold=True)
+    write_line(f"Adherence Rate: {adh_str}   (Formula: Taken / (Taken + Missed + Skipped) * 100)")
+    write_line(
+        f"Taken: {summary.taken_count}   |   Missed: {summary.missed_count}   |   "
+        f"Skipped: {summary.skipped_count}   |   Total Recorded: {summary.recorded_or_finalized_count}"
+    )
+    y += 8
+
+    write_line("Weekly Trend (Last 4 Weeks)", size=12, bold=True)
+    for pt in weekly.data:
+        pct = f"{pt.adherence_percentage:.1f}%" if pt.adherence_percentage is not None else "N/A"
+        write_line(
+            f"{pt.week_start} to {pt.week_end}  —  Taken: {pt.taken_count}, Missed: {pt.missed_count}, Skipped: {pt.skipped_count}  ({pct})",
+            size=9,
+        )
+    y += 8
+
+    write_line(f"Saved Medicines ({len(meds)})", size=12, bold=True)
+    if not meds:
+        write_line("No medicines recorded for this profile.", size=9)
+    for m in meds[:25]:
+        write_line(
+            f"- {m.get('name', 'Medicine')} ({m.get('dosage_strength') or 'strength N/A'}) "
+            f"| Status: {m.get('status', 'Active')} | Stock: {m.get('stock_quantity', 0)} {m.get('stock_unit', 'units')}",
+            size=9,
+        )
+    y += 8
+
+    write_line(f"Recent Dose History (up to 30 entries)", size=12, bold=True)
+    if not logs:
+        write_line("No medication logs recorded yet.", size=9)
+    for lg in logs[:30]:
+        rec = lg.get("recorded_at")
+        rec_str = rec.strftime("%Y-%m-%d %H:%M") if isinstance(rec, datetime) else str(rec)[:16]
+        write_line(
+            f"- {rec_str} UTC | {med_name_map.get(lg.get('medicine_id', ''), 'Medicine')} | {lg.get('status', '')}",
+            size=9,
+        )
+    y += 10
+
+    write_line(
+        "Safety Note: This report reflects user-recorded logs only. Share with your doctor or pharmacist for clinical decisions.",
+        size=8,
+        color=(0.45, 0.48, 0.52),
+    )
+
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    return pdf_bytes

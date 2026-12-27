@@ -15,6 +15,10 @@ from app.database import (
     get_collection,
 )
 from app.main import app
+from tests.supabase_test_helpers import (
+    create_supabase_user_and_headers,
+    mock_supabase_jwt_env,
+)
 
 TEST_DATABASE_NAME = "meditrack_ai_test"
 
@@ -23,11 +27,7 @@ TEST_DATABASE_NAME = "meditrack_ai_test"
 async def client() -> AsyncIterator[AsyncClient]:
     """Yield an AsyncClient wired to a clean, isolated test MongoDB database."""
     original_db_name = settings.DATABASE_NAME
-    original_secret = settings.SECRET_KEY
-
     settings.DATABASE_NAME = TEST_DATABASE_NAME
-    if not settings.SECRET_KEY:
-        settings.SECRET_KEY = "test-only-ephemeral-secret-key-do-not-use-in-prod"
 
     await close_mongodb_connection()
     connected = await connect_to_mongodb()
@@ -39,39 +39,22 @@ async def client() -> AsyncIterator[AsyncClient]:
 
     transport = ASGITransport(app=app)
     try:
-        async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            yield ac
+        with mock_supabase_jwt_env():
+            async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                yield ac
     finally:
         if _manager.client is not None:
             await _manager.client.drop_database(TEST_DATABASE_NAME)
         await close_mongodb_connection()
         settings.DATABASE_NAME = original_db_name
-        settings.SECRET_KEY = original_secret
 
 
 async def _register_and_login(
     client: AsyncClient,
     full_name: str,
     email: str,
-    password: str = "StrongPassword!123",
 ) -> tuple[dict[str, str], dict[str, str]]:
-    reg_resp = await client.post(
-        "/auth/register",
-        json={
-            "full_name": full_name,
-            "email": email,
-            "password": password,
-            "confirm_password": password,
-        },
-    )
-    assert reg_resp.status_code == 201
-    login_resp = await client.post(
-        "/auth/login",
-        json={"email": email, "password": password},
-    )
-    assert login_resp.status_code == 200
-    token = login_resp.json()["access_token"]
-    return reg_resp.json(), {"Authorization": f"Bearer {token}"}
+    return await create_supabase_user_and_headers(client, full_name, email)
 
 
 def _medicine_payload(**overrides: object) -> dict[str, object]:

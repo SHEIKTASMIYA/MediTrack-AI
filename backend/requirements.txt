@@ -10,15 +10,22 @@ python-dotenv>=1.0.1
 # MongoDB async driver (includes dnspython for Atlas mongodb+srv:// URIs)
 pymongo>=4.11.0
 
-# Authentication & password hashing
+# Authentication (Supabase Auth JWT verification via JWKS)
+PyJWT[crypto]>=2.9.0
+# Legacy password hashing (deprecated — Supabase Auth is now the sole provider)
 pwdlib[argon2]>=0.2.1
-PyJWT>=2.9.0
 
-# Prescription upload, image preprocessing, PDF handling & OCR
+# Prescription upload, image preprocessing, PDF handling & Hybrid CPU OCR (TrOCR)
 python-multipart>=0.0.12
 Pillow>=10.4.0
-pytesseract>=0.3.13
 pymupdf>=1.24.0
+numpy>=1.26.0
+transformers>=4.44.0
+torch>=2.4.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+# Deprecated (no longer required in the active OCR path)
+pytesseract>=0.3.13
 
 # Timezone database support (required on Windows for zoneinfo)
 tzdata>=2024.1

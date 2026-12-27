@@ -1,5 +1,6 @@
-"""Timezone-aware medication reminder scheduling and CRUD service."""
+"""Timezone-aware medication reminder scheduling, confirmation proposals, and CRUD service."""
 
+import re
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,6 +11,15 @@ from fastapi import HTTPException, status
 from pymongo import ASCENDING, ReturnDocument
 
 from app.database import get_collection
+from app.schemas.profile import DEFAULT_REMINDER_TIMES
+from app.schemas.prescription import (
+    MedicineReminderProposal,
+    PrescriptionCreateRemindersRequest,
+    PrescriptionCreateRemindersResponse,
+    PrescriptionReminderProposalsResponse,
+    ProposedReminderSlot,
+    VerificationStatus,
+)
 from app.schemas.reminder import (
     RecurrenceType,
     ReminderCreateRequest,
@@ -45,7 +55,7 @@ async def verify_medicine_ownership(
     med_oid = parse_object_id(medicine_id, label="medicine_id")
     doc = await get_collection("medicines").find_one(
         {"_id": med_oid, "owner_user_id": owner_user_id},
-        {"_id": 1, "name": 1, "family_profile_id": 1},
+        {"_id": 1, "name": 1, "family_profile_id": 1, "dosage_strength": 1, "dose_per_administration": 1},
     )
     if doc is None:
         raise HTTPException(
@@ -159,6 +169,13 @@ def _serialize_reminder(doc: dict[str, Any]) -> ReminderResponse:
             if doc.get("end_date")
             else None
         ),
+        food_instructions=doc.get("food_instructions"),
+        additional_instructions=doc.get("additional_instructions"),
+        dosage_strength=doc.get("dosage_strength"),
+        dose_per_administration=doc.get("dose_per_administration"),
+        slot_period=doc.get("slot_period"),
+        prescription_id=doc.get("prescription_id"),
+        source_type=doc.get("source_type") or ("prescription_confirmed" if doc.get("prescription_id") else "manual"),
         is_active=bool(doc.get("is_active", True)),
         next_occurrence_utc=_compute_next_occurrence(doc),
         created_at=ensure_utc(doc["created_at"]) or datetime.now(UTC),
@@ -166,12 +183,139 @@ def _serialize_reminder(doc: dict[str, Any]) -> ReminderResponse:
     )
 
 
+_DURATION_PARSE_RE = re.compile(
+    r"(?:(?:for|x)\s*)?(\d+)\s*(day|days|wk|wks|week|weeks|mo|month|months)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_schedule_slots(
+    frequency_pattern: str | None,
+    frequency: str | None,
+    *,
+    bedtime_dose: str | None = None,
+) -> list[tuple[str, str]]:
+    """Map an explicitly confirmed frequency/pattern into ordered (slot_key, label) pairs.
+
+    Returns an empty list when frequency is missing, PRN ('as needed'), or ambiguous,
+    and NEVER invents a frequency solely from food instructions or dose units.
+    """
+    resolved_slots: list[tuple[str, str]] = []
+    candidates = [c.strip() for c in (frequency_pattern, frequency) if c and c.strip()]
+    for raw in candidates:
+        compact = re.sub(r"\s+", "", raw.lower())
+        if re.match(r"^(?:1/2|[01])-(?:1/2|[01])-(?:1/2|[01])$", compact):
+            m_val, a_val, e_val = compact.split("-")
+            if m_val != "0":
+                resolved_slots.append(("morning", "Morning"))
+            if a_val != "0":
+                resolved_slots.append(("afternoon", "Afternoon"))
+            if e_val != "0":
+                resolved_slots.append(("evening", "Evening"))
+            break
+
+    if not resolved_slots:
+        freq_low = (frequency or "").strip().lower()
+        if freq_low and "as needed" not in freq_low and not re.search(r"\bprn\b", freq_low):
+            if any(k in freq_low for k in ("four times", "4 times", "every 6 hour", "every 6 hr")) or re.search(r"\bqid\b", freq_low):
+                resolved_slots = [
+                    ("morning", "Morning"),
+                    ("afternoon", "Afternoon"),
+                    ("evening", "Evening"),
+                    ("bedtime", "Bedtime"),
+                ]
+            elif any(k in freq_low for k in ("three times", "3 times", "thrice", "every 8 hour", "every 8 hr")) or re.search(r"\b(tds|tid)\b", freq_low):
+                resolved_slots = [
+                    ("morning", "Morning"),
+                    ("afternoon", "Afternoon"),
+                    ("evening", "Evening"),
+                ]
+            elif any(k in freq_low for k in ("twice", "2 times", "every 12 hour", "every 12 hr")) or re.search(r"\b(bd|bid)\b", freq_low):
+                resolved_slots = [
+                    ("morning", "Morning"),
+                    ("evening", "Evening"),
+                ]
+            elif any(k in freq_low for k in ("once daily", "once a day", "every 24 hour")) or re.search(r"\b(od|qd)\b", freq_low):
+                if "afternoon" in freq_low:
+                    resolved_slots = [("afternoon", "Afternoon")]
+                elif "evening" in freq_low:
+                    resolved_slots = [("evening", "Evening")]
+                elif "bedtime" in freq_low or "night" in freq_low:
+                    resolved_slots = [("bedtime", "Bedtime")]
+                else:
+                    resolved_slots = [("morning", "Morning")]
+            elif "bedtime" in freq_low or re.search(r"\bhs\b", freq_low):
+                resolved_slots = [("bedtime", "Bedtime")]
+
+    bt = (bedtime_dose or "").strip().lower()
+    if bt and bt not in ("0", "none", "nil", "-") and ("bedtime", "Bedtime") not in resolved_slots:
+        resolved_slots.append(("bedtime", "Bedtime"))
+
+    return resolved_slots
+
+
+def parse_frequency_and_duration(
+    frequency: str | None,
+    duration: str | None,
+    start_date: date | None = None,
+    frequency_pattern: str | None = None,
+) -> tuple[bool, list[str], int | None, date | None]:
+    """Translate explicitly confirmed frequency & duration into proposed slot counts & end date.
+
+    NEVER infers clock times from food instructions and NEVER invents missing duration/end dates.
+    """
+    resolved = _resolve_schedule_slots(frequency_pattern, frequency)
+    slots: list[str] = []
+    freq_low = (frequency or "").strip().lower()
+    compact_reg = re.sub(r"\s+", "", (frequency_pattern or frequency or "").strip().lower())
+    if re.match(r"^(?:1/2|[01])-(?:1/2|[01])-(?:1/2|[01])$", compact_reg):
+        slots = [
+            "Evening / Night" if key == "evening" and "m" not in compact_reg else ("Evening" if key == "evening" and len(resolved) > 1 else ("Evening / Night" if key == "evening" else lbl))
+            for key, lbl in resolved
+        ]
+        # Keep backward-compatible M-A-E labeling when M-A-E only
+        if not any(lbl == "Bedtime" for _, lbl in resolved):
+            slots = [
+                "Evening / Night" if key == "evening" else lbl
+                for key, lbl in resolved
+            ]
+    elif any(k in freq_low for k in ("four times", "4 times", "every 6 hour", "every 6 hr")) or re.search(r"\bqid\b", freq_low):
+        slots = ["Morning", "Midday", "Evening", "Night"]
+    elif any(k in freq_low for k in ("three times", "3 times", "thrice", "every 8 hour", "every 8 hr")) or re.search(r"\b(tds|tid)\b", freq_low):
+        slots = ["Morning", "Afternoon", "Night"]
+    elif any(k in freq_low for k in ("twice", "2 times", "every 12 hour", "every 12 hr")) or re.search(r"\b(bd|bid)\b", freq_low):
+        slots = ["Morning", "Evening"]
+    elif resolved:
+        slots = [
+            "Evening / Bedtime" if key == "bedtime" else ("Daily dose" if key == "morning" and len(resolved) == 1 and "morning" not in freq_low else lbl)
+            for key, lbl in resolved
+        ]
+
+    duration_days: int | None = None
+    proposed_end: date | None = None
+    dur_match = _DURATION_PARSE_RE.search(duration or "")
+    if dur_match:
+        qty = int(dur_match.group(1))
+        unit = dur_match.group(2).lower()
+        if qty >= 1:
+            if unit.startswith("wk") or unit.startswith("week"):
+                duration_days = qty * 7
+            elif unit.startswith("mo"):
+                duration_days = qty * 30
+            else:
+                duration_days = qty
+            if start_date is not None and duration_days >= 1:
+                proposed_end = start_date + timedelta(days=duration_days - 1)
+
+    return bool(slots), slots, duration_days, proposed_end
+
+
 async def create_reminder(
     owner_user_id: str,
     payload: ReminderCreateRequest,
 ) -> ReminderResponse:
     """Create a reminder for a medicine owned by the authenticated user."""
-    await verify_medicine_ownership(owner_user_id, payload.medicine_id)
+    med_doc = await verify_medicine_ownership(owner_user_id, payload.medicine_id)
     await verify_family_profile_ownership(owner_user_id, payload.family_profile_id)
 
     now = datetime.now(UTC)
@@ -190,6 +334,13 @@ async def create_reminder(
         "weekdays": payload.weekdays if payload.recurrence_type in (RecurrenceType.WEEKLY, RecurrenceType.CUSTOM_WEEKDAYS) else [],
         "start_date": payload.start_date.isoformat(),
         "end_date": payload.end_date.isoformat() if payload.end_date else None,
+        "food_instructions": payload.food_instructions,
+        "additional_instructions": payload.additional_instructions,
+        "dosage_strength": med_doc.get("dosage_strength"),
+        "dose_per_administration": med_doc.get("dose_per_administration"),
+        "slot_period": None,
+        "prescription_id": None,
+        "source_type": "manual",
         "is_active": payload.is_active,
         "created_at": now,
         "updated_at": now,
@@ -377,6 +528,13 @@ async def get_today_reminders(
                     reminder_time=doc["reminder_time"],
                     timezone=doc["timezone"],
                     recurrence_type=RecurrenceType(doc["recurrence_type"]),
+                    food_instructions=doc.get("food_instructions"),
+                    additional_instructions=doc.get("additional_instructions"),
+                    dosage_strength=doc.get("dosage_strength"),
+                    dose_per_administration=doc.get("dose_per_administration"),
+                    slot_period=doc.get("slot_period"),
+                    prescription_id=doc.get("prescription_id"),
+                    source_type=doc.get("source_type") or ("prescription_confirmed" if doc.get("prescription_id") else "manual"),
                     scheduled_at_utc=occ_utc,
                     scheduled_local=occ_utc.astimezone(rem_tz).isoformat(),
                 )
@@ -413,9 +571,509 @@ async def get_upcoming_reminders(
                     reminder_time=doc["reminder_time"],
                     timezone=doc["timezone"],
                     recurrence_type=RecurrenceType(doc["recurrence_type"]),
+                    food_instructions=doc.get("food_instructions"),
+                    additional_instructions=doc.get("additional_instructions"),
+                    dosage_strength=doc.get("dosage_strength"),
+                    dose_per_administration=doc.get("dose_per_administration"),
+                    slot_period=doc.get("slot_period"),
+                    prescription_id=doc.get("prescription_id"),
+                    source_type=doc.get("source_type") or ("prescription_confirmed" if doc.get("prescription_id") else "manual"),
                     scheduled_at_utc=occ_utc,
                     scheduled_local=occ_utc.astimezone(rem_tz).isoformat(),
                 )
             )
     results.sort(key=lambda item: item.scheduled_at_utc)
     return results
+
+
+async def get_prescription_reminder_proposals(
+    owner_user_id: str,
+    prescription_id: str,
+) -> PrescriptionReminderProposalsResponse:
+    """Build proposed reminder slot skeletons strictly for a confirmed prescription.
+
+    Requires explicit user confirmation of the prescription and never applies
+    to unverified OCR drafts or manually added medicines.
+    """
+    rx_oid = parse_object_id(prescription_id, label="prescription_id")
+    rx_doc = await get_collection("prescriptions").find_one(
+        {"_id": rx_oid, "owner_user_id": owner_user_id},
+    )
+    if rx_doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Prescription not found.",
+        )
+
+    verif_status = VerificationStatus(rx_doc.get("verification_status", VerificationStatus.UNVERIFIED))
+    if verif_status != VerificationStatus.CONFIRMED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reminders can only be proposed after explicitly confirming the prescription.",
+        )
+
+    created_med_ids = [mid for mid in (rx_doc.get("created_medicine_ids") or []) if isinstance(mid, str)]
+    if not created_med_ids:
+        return PrescriptionReminderProposalsResponse(
+            prescription_id=prescription_id,
+            original_filename=rx_doc.get("original_filename", "Prescription"),
+            prescription_date=date.fromisoformat(rx_doc["prescription_date"]) if isinstance(rx_doc.get("prescription_date"), str) else None,
+            verification_status=verif_status,
+            proposals=[],
+        )
+
+    med_oids: list[ObjectId] = []
+    for mid in created_med_ids:
+        try:
+            med_oids.append(ObjectId(mid))
+        except InvalidId:
+            continue
+
+    med_docs = await get_collection("medicines").find(
+        {
+            "_id": {"$in": med_oids},
+            "owner_user_id": owner_user_id,
+            "data_source": "prescription_extracted",
+        }
+    ).to_list(length=None)
+    med_by_id = {str(m["_id"]): m for m in med_docs}
+
+    existing_rems = await get_collection("reminders").find(
+        {"owner_user_id": owner_user_id, "prescription_id": prescription_id},
+    ).to_list(length=None)
+    rems_by_med: dict[str, list[dict[str, Any]]] = {}
+    for rem in existing_rems:
+        rems_by_med.setdefault(rem["medicine_id"], []).append(rem)
+
+    raw_rx_date = rx_doc.get("prescription_date")
+    rx_start_date: date | None = None
+    if isinstance(raw_rx_date, str):
+        try:
+            rx_start_date = date.fromisoformat(raw_rx_date)
+        except ValueError:
+            rx_start_date = None
+
+    proposals: list[MedicineReminderProposal] = []
+    for mid in created_med_ids:
+        med = med_by_id.get(mid)
+        if med is None:
+            continue
+
+        start_dt = rx_start_date
+        start_source = "confirmed_prescription" if start_dt is not None else "needs_user_selection"
+        understood, slot_labels, dur_days, prop_end = parse_frequency_and_duration(
+            med.get("frequency"),
+            med.get("duration"),
+            start_dt,
+            frequency_pattern=med.get("frequency_pattern"),
+        )
+        med_rems = rems_by_med.get(mid, [])
+        existing_times = [r["reminder_time"] for r in med_rems if r.get("reminder_time")]
+
+        proposed_slots = [
+            ProposedReminderSlot(slot_index=idx + 1, slot_label=label, suggested_time=None)
+            for idx, label in enumerate(slot_labels)
+        ]
+
+        notes_parts: list[str] = []
+        if not understood:
+            notes_parts.append("Confirmed frequency was absent or unrecognized; select custom reminder time(s) manually.")
+        if dur_days is None:
+            notes_parts.append("Duration not specified; confirm an end date or leave ongoing.")
+
+        proposals.append(
+            MedicineReminderProposal(
+                medicine_id=mid,
+                medicine_name=med["name"],
+                strength=med.get("dosage_strength"),
+                frequency=med.get("frequency"),
+                duration=med.get("duration"),
+                food_instructions=med.get("food_instructions"),
+                dosage_instructions=med.get("dosage_instructions"),
+                frequency_understood=understood,
+                proposed_slot_count=len(proposed_slots),
+                proposed_slots=proposed_slots,
+                start_date=start_dt,
+                start_date_source=start_source,
+                proposed_end_date=prop_end,
+                duration_days=dur_days,
+                duration_missing=dur_days is None,
+                already_has_reminders=len(med_rems) > 0,
+                existing_reminder_ids=[str(r["_id"]) for r in med_rems],
+                existing_times=sorted(existing_times),
+                notes=" ".join(notes_parts) if notes_parts else None,
+            )
+        )
+
+    return PrescriptionReminderProposalsResponse(
+        prescription_id=prescription_id,
+        original_filename=rx_doc.get("original_filename", "Prescription"),
+        prescription_date=rx_start_date,
+        verification_status=verif_status,
+        proposals=proposals,
+    )
+
+
+async def create_reminders_for_confirmed_prescription(
+    owner_user_id: str,
+    prescription_id: str,
+    payload: PrescriptionCreateRemindersRequest,
+) -> PrescriptionCreateRemindersResponse:
+    """Create explicit user-approved reminders strictly for confirmed prescription medicines."""
+    rx_oid = parse_object_id(prescription_id, label="prescription_id")
+    rx_doc = await get_collection("prescriptions").find_one(
+        {"_id": rx_oid, "owner_user_id": owner_user_id},
+    )
+    if rx_doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Prescription not found.",
+        )
+
+    if VerificationStatus(rx_doc.get("verification_status", VerificationStatus.UNVERIFIED)) != VerificationStatus.CONFIRMED:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot generate prescription reminders before the prescription is confirmed.",
+        )
+
+    allowed_med_ids = set(rx_doc.get("created_medicine_ids") or [])
+    rem_col = get_collection("reminders")
+    med_col = get_collection("medicines")
+    created_reminders: list[ReminderResponse] = []
+    skipped_duplicates = 0
+    replaced_count = 0
+    now = datetime.now(UTC)
+
+    for item in payload.items:
+        if item.medicine_id not in allowed_med_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Reminders can only be generated for medicines confirmed from this prescription.",
+            )
+        med_oid = parse_object_id(item.medicine_id, label="medicine_id")
+        med_doc = await med_col.find_one(
+            {
+                "_id": med_oid,
+                "owner_user_id": owner_user_id,
+                "data_source": "prescription_extracted",
+            }
+        )
+        if med_doc is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Confirmed prescription medicine record could not be verified.",
+            )
+
+        if item.end_date is not None and item.end_date < item.start_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="End date cannot be earlier than start date.",
+            )
+
+        existing_for_med = await rem_col.find(
+            {
+                "owner_user_id": owner_user_id,
+                "prescription_id": prescription_id,
+                "medicine_id": item.medicine_id,
+            }
+        ).to_list(length=None)
+
+        if existing_for_med and item.replace_existing:
+            del_res = await rem_col.delete_many(
+                {
+                    "owner_user_id": owner_user_id,
+                    "prescription_id": prescription_id,
+                    "medicine_id": item.medicine_id,
+                }
+            )
+            replaced_count += int(del_res.deleted_count)
+            existing_times_set: set[str] = set()
+        elif existing_for_med and not item.replace_existing:
+            # Preserve existing reminders unless user explicitly chooses to replace/update them.
+            skipped_duplicates += len(item.schedule_times)
+            continue
+        else:
+            existing_times_set = {r.get("reminder_time", "") for r in existing_for_med}
+
+        strength = med_doc.get("dosage_strength")
+        default_title = f"{med_doc['name']} ({strength})" if strength else med_doc["name"]
+        base_title = (item.title or default_title)[:150]
+        eff_food = item.food_instructions if item.food_instructions is not None else med_doc.get("food_instructions")
+
+        for time_str in item.schedule_times:
+            if time_str in existing_times_set:
+                skipped_duplicates += 1
+                continue
+            doc: dict[str, Any] = {
+                "owner_user_id": owner_user_id,
+                "medicine_id": item.medicine_id,
+                "family_profile_id": med_doc.get("family_profile_id"),
+                "title": base_title,
+                "reminder_time": time_str,
+                "timezone": payload.timezone,
+                "recurrence_type": item.recurrence_type.value,
+                "weekdays": [],
+                "start_date": item.start_date.isoformat(),
+                "end_date": item.end_date.isoformat() if item.end_date else None,
+                "food_instructions": eff_food,
+                "additional_instructions": med_doc.get("additional_instructions"),
+                "dosage_strength": strength,
+                "dose_per_administration": med_doc.get("dose_per_administration"),
+                "slot_period": None,
+                "prescription_id": prescription_id,
+                "source_type": "prescription_confirmed",
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+            ins = await rem_col.insert_one(doc)
+            doc["_id"] = ins.inserted_id
+            created_reminders.append(_serialize_reminder(doc))
+
+        # Keep confirmed medicine start/end dates aligned when explicitly scheduled
+        await med_col.update_one(
+            {"_id": med_oid, "owner_user_id": owner_user_id},
+            {
+                "$set": {
+                    "start_date": item.start_date.isoformat(),
+                    "end_date": item.end_date.isoformat() if item.end_date else med_doc.get("end_date"),
+                    "updated_at": now,
+                }
+            },
+        )
+
+    return PrescriptionCreateRemindersResponse(
+        prescription_id=prescription_id,
+        created_reminders=created_reminders,
+        skipped_duplicates=skipped_duplicates,
+        replaced_count=replaced_count,
+    )
+
+
+async def sync_confirmed_prescription_reminders(
+    owner_user_id: str,
+    prescription_id: str,
+    *,
+    timezone_name: str | None = None,
+    override_start_date: date | None = None,
+) -> tuple[list[str], list[str]]:
+    """Synchronize automatic slot reminders for a confirmed prescription without duplicates.
+
+    Uses the authenticated user's configured reminder slot times (`morning`, `afternoon`,
+    `evening`, `bedtime`), calculates finite end dates from confirmed durations, skips
+    unresolved/ambiguous frequencies cleanly, and updates existing reminders in-place
+    when a confirmed prescription is edited.
+    """
+    rx_oid = parse_object_id(prescription_id, label="prescription_id")
+    rx_doc = await get_collection("prescriptions").find_one(
+        {"_id": rx_oid, "owner_user_id": owner_user_id},
+    )
+    if rx_doc is None or VerificationStatus(rx_doc.get("verification_status", VerificationStatus.UNVERIFIED)) != VerificationStatus.CONFIRMED:
+        return [], []
+
+    user_doc = await get_collection("users").find_one({"supabase_user_id": owner_user_id})
+    user_times = dict(DEFAULT_REMINDER_TIMES)
+    if isinstance(user_doc, dict) and isinstance(user_doc.get("reminder_times"), dict):
+        for key in ("morning", "afternoon", "evening", "bedtime"):
+            val = user_doc["reminder_times"].get(key)
+            if isinstance(val, str) and re.match(r"^(?:[01]\d|2[0-3]):[0-5]\d$", val):
+                user_times[key] = val
+
+    raw_tz = timezone_name or (user_doc.get("preferred_timezone") if isinstance(user_doc, dict) else None) or "Asia/Kolkata"
+    tz = _validate_tz_param(raw_tz)
+
+    created_med_ids = [mid for mid in (rx_doc.get("created_medicine_ids") or []) if isinstance(mid, str)]
+    rem_col = get_collection("reminders")
+    med_col = get_collection("medicines")
+
+    # Remove stale prescription-confirmed reminders for medicines removed during edit
+    if created_med_ids:
+        await rem_col.delete_many(
+            {
+                "owner_user_id": owner_user_id,
+                "prescription_id": prescription_id,
+                "medicine_id": {"$nin": created_med_ids},
+            }
+        )
+    else:
+        await rem_col.delete_many(
+            {"owner_user_id": owner_user_id, "prescription_id": prescription_id}
+        )
+        return [], []
+
+    med_oids: list[ObjectId] = []
+    for mid in created_med_ids:
+        try:
+            med_oids.append(ObjectId(mid))
+        except InvalidId:
+            continue
+
+    med_docs = await med_col.find(
+        {"_id": {"$in": med_oids}, "owner_user_id": owner_user_id},
+    ).to_list(length=None)
+    med_by_id = {str(m["_id"]): m for m in med_docs}
+
+    now = datetime.now(UTC)
+    local_today = now.astimezone(tz).date()
+    rx_date: date | None = None
+    if isinstance(rx_doc.get("prescription_date"), str):
+        try:
+            rx_date = date.fromisoformat(rx_doc["prescription_date"])
+        except ValueError:
+            rx_date = None
+
+    active_reminder_ids: list[str] = []
+    skipped_meds: list[str] = []
+
+    for mid in created_med_ids:
+        med_doc = med_by_id.get(mid)
+        if med_doc is None:
+            continue
+
+        slots = _resolve_schedule_slots(
+            med_doc.get("frequency_pattern"),
+            med_doc.get("frequency"),
+            bedtime_dose=med_doc.get("bedtime_dose"),
+        )
+        if not slots:
+            await rem_col.delete_many(
+                {
+                    "owner_user_id": owner_user_id,
+                    "prescription_id": prescription_id,
+                    "medicine_id": mid,
+                    "source_type": "prescription_confirmed",
+                }
+            )
+            skipped_meds.append(
+                {
+                    "medicine_id": mid,
+                    "name": med_doc["name"],
+                    "reason": "Missing or unclear frequency",
+                }
+            )
+            continue
+
+        med_start: date | None = override_start_date
+        if med_start is None and isinstance(med_doc.get("start_date"), str):
+            try:
+                med_start = date.fromisoformat(med_doc["start_date"])
+            except ValueError:
+                med_start = None
+        if med_start is None:
+            med_start = rx_date or local_today
+
+        _, _, dur_days, computed_end = parse_frequency_and_duration(
+            med_doc.get("frequency"),
+            med_doc.get("duration"),
+            med_start,
+            frequency_pattern=med_doc.get("frequency_pattern"),
+        )
+        med_end: date | None = computed_end
+        if med_end is None and isinstance(med_doc.get("end_date"), str):
+            try:
+                med_end = date.fromisoformat(med_doc["end_date"])
+            except ValueError:
+                med_end = None
+        if med_end is not None and med_end < med_start:
+            med_end = med_start
+
+        if med_end is None:
+            await rem_col.delete_many(
+                {
+                    "owner_user_id": owner_user_id,
+                    "prescription_id": prescription_id,
+                    "medicine_id": mid,
+                    "source_type": "prescription_confirmed",
+                }
+            )
+            skipped_meds.append(
+                {
+                    "medicine_id": mid,
+                    "name": med_doc["name"],
+                    "reason": "Missing or unclear duration — please confirm a duration or end date",
+                }
+            )
+            continue
+
+        if med_doc.get("start_date") != med_start.isoformat() or med_doc.get("end_date") != med_end.isoformat():
+            await med_col.update_one(
+                {"_id": med_doc["_id"], "owner_user_id": owner_user_id},
+                {
+                    "$set": {
+                        "start_date": med_start.isoformat(),
+                        "end_date": med_end.isoformat() if med_end else med_doc.get("end_date"),
+                        "updated_at": now,
+                    }
+                },
+            )
+
+        target_slots = {slot_key: user_times.get(slot_key, DEFAULT_REMINDER_TIMES[slot_key]) for slot_key, _ in slots}
+        existing_for_med = await rem_col.find(
+            {
+                "owner_user_id": owner_user_id,
+                "prescription_id": prescription_id,
+                "medicine_id": mid,
+            }
+        ).to_list(length=None)
+
+        existing_by_slot: dict[str, dict[str, Any]] = {}
+        stale_ids: list[ObjectId] = []
+        for rem in existing_for_med:
+            sp = rem.get("slot_period")
+            if sp in target_slots and sp not in existing_by_slot:
+                existing_by_slot[sp] = rem
+            elif sp is None:
+                # Match legacy proposal reminder by time if any
+                matched_slot = next((k for k, t in target_slots.items() if t == rem.get("reminder_time") and k not in existing_by_slot), None)
+                if matched_slot:
+                    existing_by_slot[matched_slot] = rem
+                elif rem.get("source_type") == "prescription_confirmed":
+                    stale_ids.append(rem["_id"])
+            else:
+                stale_ids.append(rem["_id"])
+
+        if stale_ids:
+            await rem_col.delete_many({"_id": {"$in": stale_ids}, "owner_user_id": owner_user_id})
+
+        strength = med_doc.get("dosage_strength")
+        base_title = f"{med_doc['name']} ({strength})" if strength else med_doc["name"]
+        is_med_active = (med_doc.get("status") or "Active") == "Active"
+
+        for slot_key, time_hhmm in target_slots.items():
+            fields = {
+                "family_profile_id": med_doc.get("family_profile_id"),
+                "title": base_title[:150],
+                "reminder_time": time_hhmm,
+                "timezone": raw_tz,
+                "recurrence_type": RecurrenceType.DAILY.value,
+                "weekdays": [],
+                "start_date": med_start.isoformat(),
+                "end_date": med_end.isoformat() if med_end else None,
+                "food_instructions": med_doc.get("food_instructions"),
+                "additional_instructions": med_doc.get("additional_instructions"),
+                "dosage_strength": strength,
+                "dose_per_administration": med_doc.get("dose_per_administration"),
+                "slot_period": slot_key,
+                "is_active": is_med_active,
+                "updated_at": now,
+            }
+            existing_rem = existing_by_slot.get(slot_key)
+            if existing_rem is not None:
+                await rem_col.update_one(
+                    {"_id": existing_rem["_id"], "owner_user_id": owner_user_id},
+                    {"$set": fields},
+                )
+                active_reminder_ids.append(str(existing_rem["_id"]))
+            else:
+                ins_doc = {
+                    "owner_user_id": owner_user_id,
+                    "medicine_id": mid,
+                    "prescription_id": prescription_id,
+                    "source_type": "prescription_confirmed",
+                    "created_at": now,
+                    **fields,
+                }
+                ins = await rem_col.insert_one(ins_doc)
+                active_reminder_ids.append(str(ins.inserted_id))
+
+    return active_reminder_ids, skipped_meds

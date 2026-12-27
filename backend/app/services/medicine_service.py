@@ -50,10 +50,19 @@ def _serialize_medicine(doc: dict[str, Any]) -> MedicineResponse:
         family_profile_id=doc.get("family_profile_id"),
         name=doc["name"],
         generic_name=doc.get("generic_name"),
+        medicine_form=doc.get("medicine_form"),
         category=doc.get("category"),
         dosage_strength=doc.get("dosage_strength"),
+        dose_per_administration=doc.get("dose_per_administration"),
         dosage_instructions=doc.get("dosage_instructions"),
+        food_instructions=doc.get("food_instructions"),
+        additional_instructions=doc.get("additional_instructions"),
+        frequency_pattern=doc.get("frequency_pattern"),
         frequency=doc.get("frequency"),
+        morning_dose=doc.get("morning_dose"),
+        afternoon_dose=doc.get("afternoon_dose"),
+        evening_dose=doc.get("evening_dose"),
+        bedtime_dose=doc.get("bedtime_dose"),
         duration=doc.get("duration"),
         start_date=_from_iso_date(doc.get("start_date")),
         end_date=_from_iso_date(doc.get("end_date")),
@@ -66,6 +75,7 @@ def _serialize_medicine(doc: dict[str, Any]) -> MedicineResponse:
         data_source=MedicineDataSource(
             doc.get("data_source", MedicineDataSource.USER_ENTERED)
         ),
+        prescription_id=doc.get("prescription_id"),
         is_low_stock=stock_quantity <= low_stock_threshold,
         created_at=doc["created_at"],
         updated_at=doc["updated_at"],
@@ -106,10 +116,19 @@ async def create_medicine(
         "family_profile_id": payload.family_profile_id,
         "name": payload.name,
         "generic_name": payload.generic_name,
+        "medicine_form": payload.medicine_form,
         "category": payload.category,
         "dosage_strength": payload.dosage_strength,
+        "dose_per_administration": payload.dose_per_administration,
         "dosage_instructions": payload.dosage_instructions,
+        "food_instructions": payload.food_instructions,
+        "additional_instructions": payload.additional_instructions,
+        "frequency_pattern": payload.frequency_pattern,
         "frequency": payload.frequency,
+        "morning_dose": payload.morning_dose,
+        "afternoon_dose": payload.afternoon_dose,
+        "evening_dose": payload.evening_dose,
+        "bedtime_dose": payload.bedtime_dose,
         "duration": payload.duration,
         "start_date": _to_iso_date(payload.start_date),
         "end_date": _to_iso_date(payload.end_date),
@@ -244,6 +263,24 @@ async def update_medicine(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Medicine not found.",
         )
+
+    rem_sync: dict[str, Any] = {}
+    if "status" in updates:
+        rem_sync["is_active"] = updates["status"] == MedicineStatus.ACTIVE.value
+    if "end_date" in updates:
+        rem_sync["end_date"] = updates["end_date"]
+    if "start_date" in updates and updates["start_date"] is not None:
+        rem_sync["start_date"] = updates["start_date"]
+    for sync_key in ("food_instructions", "additional_instructions", "dosage_strength", "dose_per_administration"):
+        if sync_key in updates:
+            rem_sync[sync_key] = updates[sync_key]
+    if rem_sync:
+        rem_sync["updated_at"] = updates["updated_at"]
+        await get_collection("reminders").update_many(
+            {"owner_user_id": owner_user_id, "medicine_id": medicine_id},
+            {"$set": rem_sync},
+        )
+
     return _serialize_medicine(updated_doc)
 
 
@@ -251,7 +288,7 @@ async def delete_medicine(
     owner_user_id: str,
     medicine_id: str,
 ) -> None:
-    """Delete a medicine record only if owned by the authenticated user."""
+    """Delete a medicine record and clean up its associated reminders."""
     object_id = _parse_object_id(medicine_id, label="medicine_id")
     collection = get_collection("medicines")
     result = await collection.delete_one(
@@ -262,6 +299,9 @@ async def delete_medicine(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Medicine not found.",
         )
+    await get_collection("reminders").delete_many(
+        {"owner_user_id": owner_user_id, "medicine_id": medicine_id},
+    )
 
 
 async def update_medicine_stock(
@@ -351,6 +391,15 @@ async def update_medicine_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Medicine not found.",
         )
+    await get_collection("reminders").update_many(
+        {"owner_user_id": owner_user_id, "medicine_id": medicine_id},
+        {
+            "$set": {
+                "is_active": new_status == MedicineStatus.ACTIVE,
+                "updated_at": datetime.now(UTC),
+            }
+        },
+    )
     return _serialize_medicine(updated_doc)
 
 

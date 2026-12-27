@@ -25,7 +25,17 @@ def _load_model() -> Any:
             "sentence-transformers is not installed. Run "
             "'pip install sentence-transformers' to enable local embeddings."
         ) from exc
-    return SentenceTransformer(settings.EMBEDDING_MODEL)
+    # Prefer local Hugging Face cache first to avoid slow hub roundtrips on startup/queries.
+    try:
+        return SentenceTransformer(settings.EMBEDDING_MODEL, local_files_only=True)
+    except Exception:
+        return SentenceTransformer(settings.EMBEDDING_MODEL)
+
+
+def preload_embedding_model() -> bool:
+    """Load the embedding model into memory if cached or reachable."""
+    _load_model()
+    return True
 
 
 def embed_passages(texts: list[str]) -> np.ndarray:

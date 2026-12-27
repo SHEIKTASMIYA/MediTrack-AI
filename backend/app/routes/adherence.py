@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.routes.auth import get_current_user
 from app.schemas.medication_log import (
@@ -12,6 +12,7 @@ from app.schemas.medication_log import (
 )
 from app.schemas.user import UserResponse
 from app.services.adherence_service import (
+    generate_pdf_adherence_report,
     get_adherence_summary,
     get_medicine_adherence,
     get_weekly_adherence,
@@ -29,6 +30,7 @@ router = APIRouter(prefix="/adherence", tags=["Adherence Reports"])
 async def read_adherence_summary(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
+    family_profile_id: str | None = Query(default=None),
     current_user: UserResponse = Depends(get_current_user),
 ) -> AdherenceSummaryResponse:
     """Return overall adherence metrics for the authenticated user."""
@@ -36,6 +38,7 @@ async def read_adherence_summary(
         owner_user_id=current_user.id,
         start_date=start_date,
         end_date=end_date,
+        family_profile_id=family_profile_id,
     )
 
 
@@ -47,10 +50,40 @@ async def read_adherence_summary(
 )
 async def read_weekly_adherence(
     weeks: int = Query(default=4, ge=1, le=26),
+    family_profile_id: str | None = Query(default=None),
     current_user: UserResponse = Depends(get_current_user),
 ) -> WeeklyAdherenceResponse:
     """Return week-by-week adherence metrics for the authenticated user."""
-    return await get_weekly_adherence(owner_user_id=current_user.id, weeks=weeks)
+    return await get_weekly_adherence(
+        owner_user_id=current_user.id,
+        weeks=weeks,
+        family_profile_id=family_profile_id,
+    )
+
+
+@router.get(
+    "/report/pdf",
+    status_code=status.HTTP_200_OK,
+    summary="Download a PDF adherence and medicine summary report",
+)
+async def download_pdf_report(
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    family_profile_id: str | None = Query(default=None),
+    current_user: UserResponse = Depends(get_current_user),
+) -> Response:
+    """Generate and return a downloadable PDF adherence report from live MongoDB data."""
+    pdf_bytes = await generate_pdf_adherence_report(
+        owner_user_id=current_user.id,
+        start_date=start_date,
+        end_date=end_date,
+        family_profile_id=family_profile_id,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="meditrack-adherence-report.pdf"'},
+    )
 
 
 @router.get(

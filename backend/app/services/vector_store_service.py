@@ -104,6 +104,15 @@ def rebuild_index(chunk_ids: list[str], embeddings: np.ndarray) -> int:
     return len(chunk_ids)
 
 
+def has_vectors() -> bool:
+    """Return True if the in-memory FAISS index is loaded and non-empty."""
+    return (
+        _state.index is not None
+        and len(_state.id_map) > 0
+        and getattr(_state.index, "ntotal", 0) > 0
+    )
+
+
 def search_similar(
     query_vector: np.ndarray,
     top_k: int | None = None,
@@ -122,6 +131,13 @@ def search_similar(
     qvec = np.asarray(query_vector, dtype=np.float32)
     if qvec.ndim == 1:
         qvec = qvec.reshape(1, -1)
+    if qvec.shape[1] != _state.index.d:
+        logger.warning(
+            "Embedding dimension mismatch (query=%d, index=%d). Rebuild the FAISS index.",
+            qvec.shape[1],
+            _state.index.d,
+        )
+        return []
     faiss.normalize_L2(qvec)
 
     scores, indices = _state.index.search(qvec, k)

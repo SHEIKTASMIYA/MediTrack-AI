@@ -6,6 +6,33 @@ from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 _PHONE_PATTERN = re.compile(r"^\+?[0-9\s\-()]{7,20}$")
+_HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+DEFAULT_REMINDER_TIMES: dict[str, str] = {
+    "morning": "08:00",
+    "afternoon": "13:00",
+    "evening": "20:00",
+    "bedtime": "22:00",
+}
+
+
+class ReminderSlotTimes(BaseModel):
+    """User-configurable clock times for time-of-day medication slots."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    morning: str = "08:00"
+    afternoon: str = "13:00"
+    evening: str = "20:00"
+    bedtime: str = "22:00"
+
+    @field_validator("morning", "afternoon", "evening", "bedtime")
+    @classmethod
+    def validate_hhmm(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _HHMM_PATTERN.match(cleaned):
+            raise ValueError("Reminder slot time must use 24-hour HH:MM format.")
+        return cleaned
 
 
 def _validate_optional_phone(value: str | None) -> str | None:
@@ -31,6 +58,19 @@ def _validate_optional_name(value: str | None, field_label: str) -> str | None:
     return cleaned
 
 
+SUPPORTED_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "te": "Telugu",
+    "ta": "Tamil",
+    "kn": "Kannada",
+    "ml": "Malayalam",
+    "mr": "Marathi",
+    "bn": "Bengali",
+    "gu": "Gujarati",
+}
+
+
 class UserProfileResponse(BaseModel):
     """Public personal profile for the authenticated user."""
 
@@ -38,6 +78,12 @@ class UserProfileResponse(BaseModel):
     full_name: str
     email: EmailStr
     phone_number: str | None = None
+    preferred_timezone: str = "Asia/Kolkata"
+    preferred_language: str = "en"
+    auto_decrement_stock: bool = False
+    allergies: str | None = None
+    health_conditions: str | None = None
+    reminder_times: ReminderSlotTimes = Field(default_factory=ReminderSlotTimes)
     created_at: datetime
 
 
@@ -48,6 +94,22 @@ class UserProfileUpdateRequest(BaseModel):
 
     full_name: str | None = Field(default=None, min_length=2, max_length=100)
     phone_number: str | None = Field(default=None, max_length=25)
+    preferred_timezone: str | None = Field(default=None, max_length=80)
+    preferred_language: str | None = Field(default=None, max_length=10)
+    auto_decrement_stock: bool | None = None
+    allergies: str | None = Field(default=None, max_length=500)
+    health_conditions: str | None = Field(default=None, max_length=500)
+    reminder_times: ReminderSlotTimes | None = None
+
+    @field_validator("preferred_language")
+    @classmethod
+    def validate_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        code = value.strip().lower()
+        if code not in SUPPORTED_LANGUAGES:
+            raise ValueError(f"Unsupported language code '{code}'.")
+        return code
 
     @field_validator("full_name")
     @classmethod
