@@ -10,7 +10,9 @@ Combines:
 
 import asyncio
 import logging
+import math
 import re
+from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
@@ -463,14 +465,120 @@ def _parse_object_id(value: str, label: str = "conversation_id") -> ObjectId:
         ) from exc
 
 
+_LEXICAL_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "how", "i", "if", "in", "is", "it", "me", "my", "of", "on", "or",
+    "should", "that", "the", "this", "to", "what", "when", "where", "which",
+    "with", "you", "your", "about", "after", "before", "into", "more", "some",
+    "than", "them", "then", "they", "will", "would",
+})
+
+
+def _lexical_tokens(text: str) -> list[str]:
+    return [
+        tok
+        for tok in re.findall(r"[a-z0-9]{2,}", (text or "").lower())
+        if tok not in _LEXICAL_STOPWORDS
+    ]
+
+
+async def retrieve_relevant_sources_lexical(
+    question: str,
+) -> tuple[list[SourceReference], dict[str, str]]:
+    """Lightweight IDF-weighted lexical retrieval over MongoDB public medical chunks.
+
+    Requires zero ML libraries (no PyTorch, Transformers, Sentence Transformers, or FAISS)
+    so the API stays comfortably within Render's 512 MB memory limit while grounding
+    real Groq/OpenRouter answers in the curated medical knowledge base.
+    """
+    query_tokens = _lexical_tokens(question)
+    if not query_tokens:
+        return [], {}
+    query_token_set = set(query_tokens)
+
+    chunk_docs = await get_collection("medical_chunks").find().to_list(length=250)
+    if not chunk_docs:
+        return [], {}
+
+    # Compute document frequencies for IDF weighting
+    doc_tokens_list: list[tuple[dict[str, Any], Counter[str], set[str]]] = []
+    df: Counter[str] = Counter()
+    for doc in chunk_docs:
+        text = str(doc.get("text") or "")
+        title = str(doc.get("title") or "")
+        toks = _lexical_tokens(f"{title} {text}")
+        if not toks:
+            continue
+        counts = Counter(toks)
+        tok_set = set(counts.keys())
+        for tok in query_token_set & tok_set:
+            df[tok] += 1
+        doc_tokens_list.append((doc, counts, tok_set))
+
+    if not doc_tokens_list:
+        return [], {}
+
+    total_docs = len(doc_tokens_list)
+    max_possible = sum(
+        math.log((total_docs + 1) / (df[tok] + 1)) + 1.0
+        for tok in query_token_set
+    ) or 1.0
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for doc, counts, tok_set in doc_tokens_list:
+        overlap = query_token_set & tok_set
+        if not overlap:
+            continue
+        raw_score = 0.0
+        for tok in overlap:
+            idf = math.log((total_docs + 1) / (df[tok] + 1)) + 1.0
+            tf = min(counts[tok], 4)
+            raw_score += idf * (1.0 + 0.25 * (tf - 1))
+        # Slight boost when query terms appear in the document title
+        title_toks = set(_lexical_tokens(str(doc.get("title") or "")))
+        if query_token_set & title_toks:
+            raw_score *= 1.15
+        norm_score = min(1.0, round(raw_score / max_possible, 4))
+        scored.append((norm_score, doc))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top_k = max(1, int(settings.RAG_TOP_K))
+    selected = scored[:top_k]
+
+    sources: list[SourceReference] = []
+    full_texts: dict[str, str] = {}
+    for score, doc in selected:
+        chunk_id = str(doc["_id"])
+        text = str(doc.get("text") or "")
+        full_texts[chunk_id] = text
+        excerpt = text[:280].strip() + ("..." if len(text) > 280 else "")
+        sources.append(
+            SourceReference(
+                document_id=doc["document_id"],
+                chunk_id=chunk_id,
+                title=doc["title"],
+                source_organization=doc["source_organization"],
+                source_url=doc.get("source_url"),
+                page_number=doc.get("page_number"),
+                similarity_score=score,
+                excerpt=excerpt,
+            )
+        )
+    return sources, full_texts
+
+
 async def retrieve_relevant_sources(
     question: str,
 ) -> tuple[list[SourceReference], dict[str, str]]:
-    """Embed question with E5 query prefix and fetch matching MongoDB chunks off-thread.
+    """Retrieve matching public medical chunks using lexical or E5/FAISS retrieval.
 
     Returns (source_references, full_text_by_chunk_id) so the LLM receives the
     complete retrieved chunk while the API returns a concise UI excerpt.
     """
+    # Low-memory production mode: use zero-ML lexical retrieval over MongoDB chunks.
+    if search_similar is _DEFAULT_SEARCH_SIMILAR and not settings.use_vector_rag:
+        return await retrieve_relevant_sources_lexical(question)
+
     # Avoid loading the E5 model unnecessarily if the FAISS index has zero vectors.
     if search_similar is _DEFAULT_SEARCH_SIMILAR and not has_vectors():
         return [], {}

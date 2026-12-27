@@ -45,12 +45,12 @@ from app.services.vector_store_service import has_vectors, load_index
 
 
 async def _warm_rag_resources() -> None:
-    """Seed public medical references and warm the embedding model without blocking startup."""
+    """Seed public medical references and optionally warm embeddings without blocking startup."""
     try:
         await seed_default_knowledge_base()
     except Exception as exc:
         logger.warning("Medical knowledge base startup sync skipped (%s).", type(exc).__name__)
-    if has_vectors():
+    if settings.use_vector_rag and has_vectors():
         try:
             await asyncio.to_thread(preload_embedding_model)
         except Exception as exc:
@@ -61,7 +61,8 @@ async def _warm_rag_resources() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage startup and shutdown lifecycle for shared resources."""
     connected = await connect_to_mongodb()
-    load_index()
+    if settings.use_vector_rag:
+        load_index()
     warmup_task: asyncio.Task[None] | None = None
     sched_task: asyncio.Task[None] | None = None
     stop_event = asyncio.Event()
@@ -70,7 +71,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await recover_stale_processing_prescriptions()
         except Exception as exc:
             logger.warning("Stale PROCESSING prescription recovery skipped (%s).", type(exc).__name__)
-        warmup_task = asyncio.create_task(_warm_rag_resources())
+        if settings.should_run_rag_startup_sync:
+            warmup_task = asyncio.create_task(_warm_rag_resources())
         if settings.SCHEDULER_ENABLED:
             sched_task = asyncio.create_task(scheduler_loop(stop_event))
     try:
@@ -186,7 +188,9 @@ async def readiness_check() -> JSONResponse:
         "last_scheduler_tick": get_last_scheduler_tick(),
         "web_push_configured": push_state["web_push_available"],
         "groq_configured": bool(settings.resolved_groq_api_key),
-        "rag_vectors_loaded": has_vectors(),
+        "rag_mode": "vector" if settings.use_vector_rag else "lexical",
+        "rag_vectors_loaded": has_vectors() if settings.use_vector_rag else False,
+        "local_trocr_enabled": settings.is_local_trocr_enabled,
         "supabase_auth_configured": bool(settings.resolved_supabase_jwks_url),
     }
     return JSONResponse(
