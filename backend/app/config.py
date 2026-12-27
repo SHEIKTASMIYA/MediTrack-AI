@@ -92,6 +92,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_MAX_BUCKETS: int = 10000
     TRUSTED_PROXY_IPS: str = ""
 
+    # Lightweight Prometheus metrics (external scraper; no embedded Prometheus/Grafana)
+    METRICS_ENABLED: bool = True
+    METRICS_TOKEN: str = ""
+
+    # Optional Langfuse LLM observability (metadata-only; never captures prompts/PII)
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_BASE_URL: str = "https://cloud.langfuse.com"
+
     @property
     def trusted_proxy_ips_set(self) -> set[str]:
         """Return explicit proxy IPs permitted to supply X-Forwarded-For headers."""
@@ -147,6 +156,11 @@ class Settings(BaseSettings):
         if self.OCR_ENABLE_LOCAL_TROCR is not None:
             return bool(self.OCR_ENABLE_LOCAL_TROCR)
         return self.ENVIRONMENT.strip().lower() != "production"
+
+    @property
+    def is_langfuse_configured(self) -> bool:
+        """Return True when Langfuse public and secret keys are both configured."""
+        return bool(self.LANGFUSE_PUBLIC_KEY.strip() and self.LANGFUSE_SECRET_KEY.strip())
 
     @property
     def is_supabase_storage_configured(self) -> bool:
